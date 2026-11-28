@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""
+test_listeners.py - Spin up local dummy services so the scanner can be
+demonstrated safely on 127.0.0.1 (no third-party systems involved).
+
+    2222 -> fake SSH banner       (open + responsive)
+    8080 -> minimal HTTP server   (open + responsive to HEAD)
+    9000 -> accepts, never talks  (open + silent / unresponsive service)
+    7000 -> full accept queue     (SYNs dropped -> simulates a firewall DROP rule,
+                                   so the port shows as FILTERED)
+"""
+import socket
+import socketserver
+import threading
+import time
+
+
+class SSHBanner(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(b"SSH-2.0-OpenSSH_9.6 (demo)\r\n")
+
+
+class HTTPHead(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.recv(1024)
+        self.request.sendall(b"HTTP/1.0 200 OK\r\nServer: demo-httpd\r\n\r\n")
+
+
+class Silent(socketserver.BaseRequestHandler):
+    def handle(self):
+        time.sleep(5)
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+if __name__ == "__main__":
+    for port, handler in ((2222, SSHBanner), (8080, HTTPHead), (9000, Silent)):
+        srv = Server(("127.0.0.1", port), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        print(f"[*] Listening on 127.0.0.1:{port} ({handler.__name__})")
+
+    # Black hole: backlog 0 + never accept() + pre-filled queue => new SYNs are
+    # silently dropped by the kernel, exactly how a DROP firewall rule looks.
+    hole = socket.socket()
+    hole.bind(("127.0.0.1", 7000))
+    hole.listen(0)
+    fillers = []
+    for _ in range(3):
+        c = socket.socket()
+        c.setblocking(False)
+        c.connect_ex(("127.0.0.1", 7000))
+        fillers.append(c)
+    print("[*] Listening on 127.0.0.1:7000 (black hole / simulated firewall DROP)")
+    print("[*] Press Ctrl+C to stop")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\n[*] Stopped")
