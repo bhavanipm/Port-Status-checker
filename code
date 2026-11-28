@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""
+portscanner.py - TCP connect port scanner with service responsiveness checks.
+
+Classifies each port as:
+    OPEN      - TCP three-way handshake completed
+    CLOSED    - Target actively refused the connection (RST received)
+    FILTERED  - No response / unreachable (timeout, firewall drop, ICMP error)
+
+For OPEN ports it also measures connection latency and tries to grab a
+service banner to check whether the service is actually responsive.
+
+LEGAL NOTICE: Only scan systems you own or have explicit written permission
+to test. Unauthorized scanning may be illegal. scanme.nmap.org may be
+scanned for testing purposes (see https://nmap.org/book/legal-issues.html).
+"""
+
+import argparse
+import errno
+import json
+import re
+import socket
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+
+OPEN, CLOSED, FILTERED = "OPEN", "CLOSED", "FILTERED"
+
+# Ports where the server speaks only after the client does (HTTP-style).
+HTTP_PORTS = {80, 8000, 8080, 8888, 8008}
+
+# Fallback names in case the OS services database is missing or malformed.
+COMMON_SERVICES = {
+    21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "domain", 80: "http",
+    110: "pop3", 143: "imap", 443: "https", 445: "microsoft-ds", 3306: "mysql",
+    3389: "ms-wbt-server", 5432: "postgresql", 8080: "http-alt",
+}
+
+# errno values that mean "something in the network path blocked us".
+FILTERED_ERRNOS = {
+    errno.EHOSTUNREACH,
+    errno.ENETUNREACH,
+    errno.ETIMEDOUT,
+    errno.EAGAIN,  # connect_ex() returns this when the socket timeout expires
+    getattr(errno, "EHOSTDOWN", -1),
+}
+
+
+# --------------------------------------------------------------------------- #
+# Input handling
+# --------------------------------------------------------------------------- #
+def parse_ports(spec: str) -> list[int]:
+    """Parse '22', '20-25', or '22,80,443,8000-8010' into a sorted port list."""
+    ports: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            lo, hi = int(lo), int(hi)
+            if lo > hi:
+                raise ValueError(f"Invalid range '{part}': start > end")
+            ports.update(range(lo, hi + 1))
+        else:
+            ports.add(int(part))
+    bad = [p for p in ports if not 1 <= p <= 65535]
+    if bad or not ports:
+        raise ValueError("Ports must be between 1 and 65535")
+    return sorted(ports)
+
+
+def resolve_target(target: str) -> str:
+    """Resolve a hostname or validate an IP; return the IPv4 address."""
+    try:
+        return socket.gethostbyname(target)
+    except socket.gaierror as exc:
+        raise SystemExit(f"[!] Cannot resolve '{target}': {exc}")
+
+
+# --------------------------------------------------------------------------- #
+# Core scanning logic
+# --------------------------------------------------------------------------- #
+def grab_banner(sock: socket.socket, host: str, port: int, timeout: float) -> str:
+    """Try to read a banner; for HTTP ports send a HEAD request first."""
+    sock.settimeout(timeout)
+    try:
+        if port in HTTP_PORTS:
+            sock.sendall(f"HEAD / HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
+        data = sock.recv(256)
+        text = data.decode("utf-8", errors="replace").strip()
+        return text.splitlines()[0][:60] if text else ""
+    except (socket.timeout, OSError):
+        return ""
+
+
+def service_name(port: int) -> str:
+    """Best-effort port -> service name, tolerant of a broken services file."""
+    try:
+        name = socket.getservbyport(port, "tcp")
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._-]*", name):
+            return name
+    except OSError:
+        pass
+    return COMMON_SERVICES.get(port, "unknown")
+
+
+def scan_port(host: str, port: int, timeout: float, grab: bool) -> dict:
+    """Attempt a full TCP handshake against host:port and classify the result."""
+    result = {"port": port, "state": FILTERED, "latency_ms": None,
+              "service": "", "banner": "", "responsive": None}
+    result["service"] = service_name(port)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    start = time.perf_counter()
+    try:
+        code = sock.connect_ex((host, port))
+        elapsed = (time.perf_counter() - start) * 1000
+
+        if code == 0:
+            result["state"] = OPEN
+            result["latency_ms"] = round(elapsed, 2)
+            if grab:
+                banner = grab_banner(sock, host, port, timeout)
+                result["banner"] = banner
+                # "Responsive" = the service sent us data back.
+                result["responsive"] = bool(banner)
+        elif code == errno.ECONNREFUSED:
+            result["state"] = CLOSED
+        elif code in FILTERED_ERRNOS:
+            result["state"] = FILTERED
+        else:
+            result["state"] = FILTERED
+    except socket.timeout:
+        result["state"] = FILTERED
+    except OSError:
+        result["state"] = FILTERED
+    finally:
+        sock.close()
+    return result
+
+
+def run_scan(host: str, ports: list[int], timeout: float, workers: int,
+             grab: bool) -> list[dict]:
+    results = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(scan_port, host, p, timeout, grab) for p in ports]
+        for fut in as_completed(futures):
+            results.append(fut.result())
+    return sorted(results, key=lambda r: r["port"])
+
+
+# --------------------------------------------------------------------------- #
+# Output
+# --------------------------------------------------------------------------- #
+def print_table(results: list[dict], show_all: bool) -> None:
+    rows = results if show_all else [r for r in results if r["state"] == OPEN]
+    header = f"{'PORT':<7}{'STATE':<10}{'SERVICE':<14}{'LATENCY':<11}{'RESPONSIVE':<12}BANNER"
+    print(header)
+    print("-" * len(header) + "-" * 20)
+    for r in rows:
+        lat = f"{r['latency_ms']} ms" if r["latency_ms"] is not None else "-"
+        resp = {True: "yes", False: "no (silent)", None: "-"}[r["responsive"]]
+        print(f"{r['port']:<7}{r['state']:<10}{r['service']:<14}{lat:<11}{resp:<12}{r['banner']}")
+    if not show_all:
+        hidden = len(results) - len(rows)
+        if hidden:
+            print(f"\n({hidden} closed/filtered ports hidden - use --show-all to list them)")
+
+
+def print_summary(results: list[dict], elapsed: float) -> None:
+    counts = {s: sum(1 for r in results if r["state"] == s)
+              for s in (OPEN, CLOSED, FILTERED)}
+    print("\nSummary")
+    print("-------")
+    print(f"Open: {counts[OPEN]}   Closed: {counts[CLOSED]}   "
+          f"Filtered: {counts[FILTERED]}   Total: {len(results)}")
+    print(f"Scan completed in {elapsed:.2f}s")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="TCP connect port scanner (authorized testing only).")
+    ap.add_argument("target", nargs="?", help="Target IP address or hostname")
+    ap.add_argument("-p", "--ports", help="Ports, e.g. 22,80 or 1-1024 or 22,80,8000-8100")
+    ap.add_argument("-t", "--timeout", type=float, default=1.0,
+                    help="Per-port timeout in seconds (default: 1.0)")
+    ap.add_argument("-w", "--workers", type=int, default=100,
+                    help="Concurrent threads (default: 100)")
+    ap.add_argument("--no-banner", action="store_true",
+                    help="Skip banner grabbing / responsiveness check")
+    ap.add_argument("--show-all", action="store_true",
+                    help="List closed and filtered ports in the table too")
+    ap.add_argument("-o", "--output", help="Save results to a JSON file")
+    args = ap.parse_args()
+
+    # Interactive prompts if arguments were not supplied.
+    target = args.target or input("Target IP / hostname: ").strip()
+    port_spec = args.ports or input("Port range (e.g. 1-1024 or 22,80,443): ").strip()
+
+    try:
+        ports = parse_ports(port_spec)
+    except ValueError as exc:
+        sys.exit(f"[!] {exc}")
+    if args.timeout <= 0:
+        sys.exit("[!] Timeout must be greater than 0")
+
+    ip = resolve_target(target)
+    started = datetime.now()
+    print("=" * 70)
+    print(f" Port scan started : {started:%Y-%m-%d %H:%M:%S}")
+    print(f" Target            : {target} ({ip})")
+    print(f" Ports             : {len(ports)} ({ports[0]}-{ports[-1]})")
+    print(f" Timeout / Threads : {args.timeout}s / {args.workers}")
+    print("=" * 70)
+
+    t0 = time.perf_counter()
+    try:
+        results = run_scan(ip, ports, args.timeout, args.workers, not args.no_banner)
+    except KeyboardInterrupt:
+        sys.exit("\n[!] Scan interrupted by user")
+    elapsed = time.perf_counter() - t0
+
+    print_table(results, show_all=args.show_all or len(ports) <= 30)
+    print_summary(results, elapsed)
+
+    if args.output:
+        with open(args.output, "w") as fh:
+            json.dump({"target": target, "ip": ip,
+                       "started": started.isoformat(), "results": results}, fh, indent=2)
+        print(f"Results saved to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
