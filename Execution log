@@ -1,0 +1,82 @@
+################ SETUP: local test services ################
+$ python3 test_listeners.py &
+[*] Listening on 127.0.0.1:2222 (SSHBanner)
+[*] Listening on 127.0.0.1:8080 (HTTPHead)
+[*] Listening on 127.0.0.1:9000 (Silent)
+[*] Listening on 127.0.0.1:7000 (black hole / simulated firewall DROP)
+[*] Press Ctrl+C to stop
+
+################ RUN 1: targeted ports (OPEN / CLOSED / FILTERED) ################
+$ python3 portscanner.py 127.0.0.1 -p 22,2222,7000,8080,9000,8443 -t 1.0
+======================================================================
+ Port scan started : 2026-11-27 11:21:41
+ Target            : 127.0.0.1 (127.0.0.1)
+ Ports             : 6 (22-9000)
+ Timeout / Threads : 1.0s / 100
+======================================================================
+PORT   STATE     SERVICE       LATENCY    RESPONSIVE  BANNER
+--------------------------------------------------------------------------------
+22     CLOSED    ssh           -          -           
+2222   OPEN      unknown       0.73 ms    yes         SSH-2.0-OpenSSH_9.6 (demo)
+7000   FILTERED  bbs           -          -           
+8080   OPEN      http-alt      0.01 ms    yes         HTTP/1.0 200 OK
+8443   CLOSED    unknown       -          -           
+9000   OPEN      unknown       0.01 ms    no (silent) 
+
+Summary
+-------
+Open: 3   Closed: 2   Filtered: 1   Total: 6
+Scan completed in 1.00s
+
+################ RUN 2: range scan 1-10000 (open ports only, JSON export) ################
+$ python3 portscanner.py 127.0.0.1 -p 1-10000 -t 0.5 -o logs/scan_results.json
+======================================================================
+ Port scan started : 2026-11-27 11:21:42
+ Target            : 127.0.0.1 (127.0.0.1)
+ Ports             : 10000 (1-10000)
+ Timeout / Threads : 0.5s / 100
+======================================================================
+PORT   STATE     SERVICE       LATENCY    RESPONSIVE  BANNER
+--------------------------------------------------------------------------------
+2024   OPEN      unknown       6.84 ms    no (silent) 
+2222   OPEN      unknown       6.65 ms    yes         SSH-2.0-OpenSSH_9.6 (demo)
+8080   OPEN      http-alt      2.46 ms    yes         HTTP/1.0 200 OK
+9000   OPEN      unknown       6.43 ms    no (silent) 
+
+(9996 closed/filtered ports hidden - use --show-all to list them)
+
+Summary
+-------
+Open: 4   Closed: 9995   Filtered: 1   Total: 10000
+Scan completed in 0.84s
+Results saved to logs/scan_results.json
+
+################ RUN 3: mixed list/range syntax with --show-all ################
+$ python3 portscanner.py localhost -p 2220-2224,8079-8081 --show-all -t 0.5
+======================================================================
+ Port scan started : 2026-11-27 11:21:43
+ Target            : localhost (127.0.0.1)
+ Ports             : 8 (2220-8081)
+ Timeout / Threads : 0.5s / 100
+======================================================================
+PORT   STATE     SERVICE       LATENCY    RESPONSIVE  BANNER
+--------------------------------------------------------------------------------
+2220   CLOSED    unknown       -          -           
+2221   CLOSED    unknown       -          -           
+2222   OPEN      unknown       0.02 ms    yes         SSH-2.0-OpenSSH_9.6 (demo)
+2223   CLOSED    unknown       -          -           
+2224   CLOSED    unknown       -          -           
+8079   CLOSED    unknown       -          -           
+8080   OPEN      http-alt      0.02 ms    yes         HTTP/1.0 200 OK
+8081   CLOSED    tproxy        -          -           
+
+Summary
+-------
+Open: 2   Closed: 6   Filtered: 0   Total: 8
+Scan completed in 0.00s
+
+################ RUN 4: input validation ################
+$ python3 portscanner.py 127.0.0.1 -p 70000
+[!] Ports must be between 1 and 65535
+$ python3 portscanner.py not-a-real-host.invalid -p 80
+[!] Cannot resolve 'not-a-real-host.invalid': [Errno -2] Name or service not known
